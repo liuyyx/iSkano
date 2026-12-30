@@ -1,0 +1,93 @@
+name: iOS unsigned build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "src/**"
+      - "app.json"
+      - "package.json"
+      - "package-lock.json"
+      - "patches/**"
+      - ".github/workflows/ios.yml"
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          node -v
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Prebuild iOS project (Expo CNG)
+        run: npx expo prebuild -p ios --no-install --clean
+
+      - name: Install CocoaPods
+        run: |
+          cd ios
+          pod install --repo-update
+
+      - name: Resolve workspace and scheme
+        id: meta
+        run: |
+          WS=$(ls ios/*.xcworkspace | head -1)
+          echo "workspace=$WS" >> "$GITHUB_OUTPUT"
+          xcodebuild -workspace "$WS" -list
+          SCHEME=$(xcodebuild -workspace "$WS" -list -json | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['workspace']['schemes'][0])")
+          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
+          echo "Picked scheme: $SCHEME"
+          echo "$SCHEME" > "$RUNNER_TEMP/scheme.txt"
+
+      - name: Build unsigned archive
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -workspace "${{ steps.meta.outputs.workspace }}" \
+            -scheme "${{ steps.meta.outputs.scheme }}" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=NO \
+            archive
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP=$(find "$RUNNER_TEMP/App.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' | head -1)
+          echo "APP=$APP"
+          rm -rf "$RUNNER_TEMP/Payload"
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP"
+          zip -qry unsigned.ipa Payload
+          ls -lh unsigned.ipa
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: iSkano-unsigned-ipa
+          path: ${{ runner.temp }}/unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
